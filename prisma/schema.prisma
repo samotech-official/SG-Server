@@ -1,0 +1,242 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+// Looking for ways to speed up your queries, or scale easily with your serverless or edge functions?
+// Try Prisma Accelerate: https://pris.ly/cli/accelerate-init
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// LANGUAGES — your original model, extended with new relations
+// ─────────────────────────────────────────────────────────────────────────────
+model Languages {
+  code        String  @id
+  nameEnglish String
+  nameNative  String
+  script      String?
+  rtl         Boolean @default(false)
+  isSupported Boolean @default(true)
+  region      String?
+  flagEmoji   String?
+
+  // ── original relations ──
+  users    Users[]
+  messages Messages[]
+
+  // ── new relations ──
+  conversationMembers ConversationMembers[]
+  messageTranslations MessageTranslations[]
+  newMessages         NewMessages[]
+
+  @@map("languages")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// USERS — your original model, extended with new relations
+// ─────────────────────────────────────────────────────────────────────────────
+model Users {
+  id             Int     @id @default(autoincrement())
+  email          String  @unique
+  name           String
+  about          String  @default("")
+  profilePicture String  @default("")
+  languageCode   String?
+
+  // ── original relations ──
+  language         Languages? @relation(fields: [languageCode], references: [code])
+  sentMessages     Messages[] @relation("sentMessages")
+  receivedMessages Messages[] @relation("receivedMessages")
+
+  // ── new relations ──
+  createdConversations Conversations[]       @relation("ConversationCreator")
+  memberships          ConversationMembers[]
+  newSentMessages      NewMessages[]
+  messageReads         MessageReads[]
+  messageReactions     MessageReactions[]
+  pushSubscriptions    PushSubscriptions[]
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// MESSAGES — your original model, untouched
+// ─────────────────────────────────────────────────────────────────────────────
+model Messages {
+  id            Int      @id @default(autoincrement())
+  senderId      Int
+  receiverId    Int
+  languageCode  String?
+  type          String   @default("text")
+  message       String
+  messageStatus String   @default("sent")
+  createdAt     DateTime @default(now())
+
+  sender   Users      @relation("sentMessages", fields: [senderId], references: [id])
+  receiver Users      @relation("receivedMessages", fields: [receiverId], references: [id])
+  language Languages? @relation(fields: [languageCode], references: [code])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// CONVERSATIONS — group/channel/direct conversations
+// ─────────────────────────────────────────────────────────────────────────────
+model Conversations {
+  id            String    @id @default(uuid())
+  type          String    // 'direct' | 'group' | 'channel'
+  name          String?
+  createdBy     Int
+  createdAt     DateTime  @default(now())
+  lastMessageAt DateTime?
+  isArchived    Boolean   @default(false)
+
+  creator  Users                 @relation("ConversationCreator", fields: [createdBy], references: [id])
+  members  ConversationMembers[]
+  messages NewMessages[]
+
+  @@index([lastMessageAt(sort: Desc)])
+  @@map("conversations")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// CONVERSATION_MEMBERS — who is in each conversation + their language pref
+// ─────────────────────────────────────────────────────────────────────────────
+model ConversationMembers {
+  conversationId    String
+  userId            Int
+  role              String    @default("member") // 'owner' | 'admin' | 'member'
+  preferredLanguage String
+  joinedAt          DateTime  @default(now())
+  lastReadAt        DateTime?
+  isMuted           Boolean   @default(false)
+
+  conversation Conversations @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  user         Users         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  language     Languages     @relation(fields: [preferredLanguage], references: [code])
+
+  @@id([conversationId, userId])
+  @@index([userId, lastReadAt(sort: Desc)])
+  @@map("conversation_members")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// NEW_MESSAGES — full-featured messages for group/channel conversations
+// Named NewMessages to avoid collision with your original Messages model
+// ─────────────────────────────────────────────────────────────────────────────
+model NewMessages {
+  id               String   @id @default(uuid())
+  conversationId   String
+  senderId         Int
+  originalContent  String
+  originalLanguage String
+  contentType      String   @default("text") // 'text' | 'image' | 'file' | 'system'
+  parentMessageId  String?
+  sentAt           DateTime @default(now())
+  isDeleted        Boolean  @default(false)
+  isEdited         Boolean  @default(false)
+
+  conversation Conversations        @relation(fields: [conversationId], references: [id])
+  sender       Users                @relation(fields: [senderId], references: [id])
+  language     Languages            @relation(fields: [originalLanguage], references: [code])
+  parent       NewMessages?         @relation("MessageReplies", fields: [parentMessageId], references: [id])
+  replies      NewMessages[]        @relation("MessageReplies")
+  translations MessageTranslations[]
+  reads        MessageReads[]
+  reactions    MessageReactions[]
+  attachments  MediaAttachments[]
+
+  @@index([conversationId, sentAt(sort: Desc)])
+  @@index([senderId, sentAt(sort: Desc)])
+  @@index([parentMessageId])
+  @@map("new_messages")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// MESSAGE_TRANSLATIONS — per-language translated content, cached in DB
+// ─────────────────────────────────────────────────────────────────────────────
+model MessageTranslations {
+  id                String   @id @default(uuid())
+  messageId         String
+  targetLanguage    String
+  translatedContent String
+  translationSource String   @default("machine") // 'machine' | 'human' | 'cached'
+  translatedAt      DateTime @default(now())
+  isVerified        Boolean  @default(false)
+
+  message  NewMessages @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  language Languages   @relation(fields: [targetLanguage], references: [code])
+
+  @@unique([messageId, targetLanguage])
+  @@map("message_translations")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// MESSAGE_READS — read receipts, batched on the client side
+// ─────────────────────────────────────────────────────────────────────────────
+model MessageReads {
+  messageId String
+  userId    Int
+  readAt    DateTime @default(now())
+
+  message NewMessages @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  user    Users       @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([messageId, userId])
+  @@index([userId, readAt(sort: Desc)])
+  @@map("message_reads")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// MESSAGE_REACTIONS — emoji reactions on messages
+// ─────────────────────────────────────────────────────────────────────────────
+model MessageReactions {
+  messageId String
+  userId    Int
+  emojiCode String
+  reactedAt DateTime @default(now())
+
+  message NewMessages @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  user    Users       @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([messageId, userId, emojiCode])
+  @@index([messageId])
+  @@map("message_reactions")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// MEDIA_ATTACHMENTS — file/image/video references (actual files go to S3/R2)
+// ─────────────────────────────────────────────────────────────────────────────
+model MediaAttachments {
+  id            String   @id @default(uuid())
+  messageId     String
+  fileUrl       String
+  fileType      String
+  fileSizeBytes BigInt
+  metadata      Json?    // { width, height, duration, thumbnailUrl }
+  uploadedAt    DateTime @default(now())
+
+  message NewMessages @relation(fields: [messageId], references: [id], onDelete: Cascade)
+
+  @@index([messageId])
+  @@map("media_attachments")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PUSH_SUBSCRIPTIONS — device tokens for push notifications
+// ─────────────────────────────────────────────────────────────────────────────
+model PushSubscriptions {
+  id          String    @id @default(uuid())
+  userId      Int
+  platform    String    // 'apns' | 'fcm' | 'web'
+  deviceToken String    @unique
+  createdAt   DateTime  @default(now())
+  expiresAt   DateTime?
+
+  user Users @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("push_subscriptions")
+}
